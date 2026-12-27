@@ -1,0 +1,21 @@
+use std::bench::{Bencher, black_box};
+
+use hfsplus::HfsPlusBuilder;
+
+#[bench]
+fn hfsplus_build_32k(b: &mut Bencher) {
+    let payload = vec![0x22u8; 32 * 1024];
+    b.set_bytes(payload.len() as u64);
+    b.iter(|| {
+        let mut hfs = HfsPlusBuilder::new("BenchVol");
+        hfs.add_file(
+            "App.app/Contents/MacOS/app",
+            0o755,
+            black_box(payload.clone()),
+        )
+        .unwrap();
+        hfs.add_symlink("Applications", "/Applications").unwrap();
+        let raw = hfs.finish().unwrap();
+        black_box(raw.len())
+    });
+}

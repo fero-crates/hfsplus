@@ -1,0 +1,771 @@
+//! Pure-Fero read-only HFS+ filesystem volume image builder (Apple TN1150).
+//!
+//! Produces deterministic, unfragmented 4096-byte-block HFS+ volume images supporting nested
+//! directories, executable Unix file modes, and macOS symbolic links (`slnk`/`rhap`).
+//!
+//! # Quick Start
+//!
+//! ```fero
+//! use hfsplus::HfsPlusBuilder;
+//!
+//! let mut hfs = HfsPlusBuilder::new("MyApp");
+//! hfs.add_file("MyApp.app/Contents/PkgInfo", 0o644, b"APPL????".to_vec())
+//!     .unwrap();
+//! hfs.add_symlink("Applications", "/Applications").unwrap();
+//! let raw = hfs.finish().unwrap();
+//! assert_eq!(&raw[1024..1026], b"H+");
+//! ```
+
+#![deny(missing_docs)]
+
+use std::collections::BTreeMap;
+
+use errors::Error;
+
+const BLOCK_SIZE: usize = 4096;
+const CAT_NODE_SIZE: usize = 8192;
+const EXT_NODE_SIZE: usize = 4096;
+
+const HFS_ROOT_PARENT_ID: u32 = 1;
+const HFS_ROOT_FOLDER_ID: u32 = 2;
+const HFS_FIRST_USER_CNID: u32 = 16;
+
+// Fixed deterministic HFS+ timestamp (seconds since 1904-01-01; ~2026-01-01 UTC).
+const HFS_EPOCH_2026: u32 = 3_849_984_000;
+
+/// Error returned while constructing an HFS+ volume image.
+#[derive(Debug, Error)]
+pub enum HfsPlusError {
+    /// Invalid path, filename length limit, or tree structure.
+    #[error("HFS+ format error: {0}")]
+    Format(String),
+}
+
+/// Result alias for HFS+ operations.
+pub type Result<T> = std::result::Result<T, HfsPlusError>;
+
+#[derive(Clone, Debug)]
+enum HfsNodeKind {
+    Dir {
+        children: BTreeMap<String, usize>,
+    },
+    File {
+        mode: u32,
+        data: Vec<u8>,
+        is_symlink: bool,
+    },
+}
+
+struct HfsNode {
+    cnid: u32,
+    parent_cnid: u32,
+    name: String,
+    kind: HfsNodeKind,
+    data_start_block: u32,
+    data_block_count: u32,
+}
+
+/// Pure-Fero read-only HFS+ disk volume builder.
+pub struct HfsPlusBuilder {
+    nodes: Vec<HfsNode>,
+    next_cnid: u32,
+}
+
+impl HfsPlusBuilder {
+    /// Creates a new HFS+ volume builder with the given mounted `volume_name`.
+    pub fn new(volume_name: &str) -> HfsPlusBuilder {
+        let name = if volume_name.trim().is_empty() {
+            "Application".to_string()
+        } else {
+            volume_name.to_string()
+        };
+        let root = HfsNode {
+            cnid: HFS_ROOT_FOLDER_ID,
+            parent_cnid: HFS_ROOT_PARENT_ID,
+            name,
+            kind: HfsNodeKind::Dir {
+                children: BTreeMap::new(),
+            },
+            data_start_block: 0,
+            data_block_count: 0,
+        };
+        HfsPlusBuilder {
+            nodes: vec![root],
+            next_cnid: HFS_FIRST_USER_CNID,
+        }
+    }
+
+    /// Ensures a directory path (using `/` separators) exists inside the volume.
+    pub fn add_dir(&mut self, rel_path: &str) -> Result<()> {
+        let _ = self.ensure_dir_path(rel_path)?;
+        Ok(())
+    }
+
+    /// Adds a regular file at `rel_path` with Unix permission bits `mode`.
+    pub fn add_file(&mut self, rel_path: &str, mode: u32, data: Vec<u8>) -> Result<()> {
+        self.insert_leaf(rel_path, mode, data, false)
+    }
+
+    /// Adds a symbolic link at `rel_path` pointing to `target` (e.g. `"/Applications"`).
+    pub fn add_symlink(&mut self, rel_path: &str, target: &str) -> Result<()> {
+        self.insert_leaf(rel_path, 0o777, target.as_bytes().to_vec(), true)
+    }
+
+    fn insert_leaf(
+        &mut self,
+        rel_path: &str,
+        mode: u32,
+        data: Vec<u8>,
+        is_symlink: bool,
+    ) -> Result<()> {
+        let clean = rel_path.trim_matches('/');
+        if clean.is_empty() {
+            return Err(HfsPlusError::Format("HFS+ file path is empty".to_string()));
+        }
+        let (dir_part, name) = clean
+            .rfind('/')
+            .map_or(("", clean), |idx| (&clean[..idx], &clean[idx + 1..]));
+        let parent_idx = self.ensure_dir_path(dir_part)?;
+        let parent_cnid = self.nodes[parent_idx].cnid;
+        let cnid = self.next_cnid;
+        self.next_cnid += 1;
+
+        let new_idx = self.nodes.len();
+        self.nodes.push(HfsNode {
+            cnid,
+            parent_cnid,
+            name: name.to_string(),
+            kind: HfsNodeKind::File {
+                mode,
+                data,
+                is_symlink,
+            },
+            data_start_block: 0,
+            data_block_count: 0,
+        });
+
+        if let HfsNodeKind::Dir { ref mut children } = self.nodes[parent_idx].kind {
+            children.insert(name.to_string(), new_idx);
+        }
+        Ok(())
+    }
+
+    fn ensure_dir_path(&mut self, rel_dir: &str) -> Result<usize> {
+        let mut cur_idx = 0usize;
+        for part in rel_dir.split('/').filter(|s| !s.is_empty()) {
+            let existing = match self.nodes[cur_idx].kind {
+                HfsNodeKind::Dir { ref children } => children.get(part).copied(),
+                HfsNodeKind::File { .. } => {
+                    return Err(HfsPlusError::Format(
+                        format!(
+                        "HFS+ path component `{part}` has a file as parent"
+                    ),
+                    ));
+                }
+            };
+            if let Some(child_idx) = existing {
+                cur_idx = child_idx;
+            } else {
+                let parent_cnid = self.nodes[cur_idx].cnid;
+                let cnid = self.next_cnid;
+                self.next_cnid += 1;
+                let new_idx = self.nodes.len();
+                self.nodes.push(HfsNode {
+                    cnid,
+                    parent_cnid,
+                    name: part.to_string(),
+                    kind: HfsNodeKind::Dir {
+                        children: BTreeMap::new(),
+                    },
+                    data_start_block: 0,
+                    data_block_count: 0,
+                });
+                if let HfsNodeKind::Dir { ref mut children } = self.nodes[cur_idx].kind {
+                    children.insert(part.to_string(), new_idx);
+                }
+                cur_idx = new_idx;
+            }
+        }
+        Ok(cur_idx)
+    }
+
+    /// Serializes the HFS+ volume into a raw disk image byte vector (aligned to 4096 bytes).
+    pub fn finish(mut self) -> Result<Vec<u8>> {
+        let mut file_count: u32 = 0;
+        let mut folder_count: u32 = 0;
+        let mut total_data_blocks: u32 = 0;
+        for (idx, node) in self.nodes.iter().enumerate() {
+            match node.kind {
+                HfsNodeKind::Dir { .. } => {
+                    if idx > 0 {
+                        folder_count += 1;
+                    }
+                }
+                HfsNodeKind::File { ref data, .. } => {
+                    file_count += 1;
+                    let blocks = data.len().div_ceil(BLOCK_SIZE) as u32;
+                    total_data_blocks = total_data_blocks.saturating_add(blocks);
+                }
+            }
+        }
+
+        let dummy_cat = build_catalog_btree(&self.nodes)?;
+        let cat_blocks = (dummy_cat.len() / BLOCK_SIZE) as u32;
+        let ext_blocks = (EXT_NODE_SIZE / BLOCK_SIZE) as u32;
+
+        let mut alloc_blocks: u32 = 1;
+        let total_blocks = loop {
+            let used = 1 + alloc_blocks + ext_blocks + cat_blocks + total_data_blocks + 1;
+            let candidate = used.max(128);
+            let needed_alloc_bytes = (candidate as usize).div_ceil(8);
+            let needed_alloc_blocks = needed_alloc_bytes.div_ceil(BLOCK_SIZE) as u32;
+            if needed_alloc_blocks <= alloc_blocks {
+                break candidate;
+            }
+            alloc_blocks = needed_alloc_blocks;
+        };
+
+        let alloc_start: u32 = 1;
+        let ext_start: u32 = alloc_start + alloc_blocks;
+        let cat_start: u32 = ext_start + ext_blocks;
+        let data_start: u32 = cat_start + cat_blocks;
+
+        let mut cur_block = data_start;
+        for node in &mut self.nodes {
+            if let HfsNodeKind::File { ref data, .. } = node.kind {
+                let blocks = data.len().div_ceil(BLOCK_SIZE) as u32;
+                if blocks > 0 {
+                    node.data_start_block = cur_block;
+                    node.data_block_count = blocks;
+                    cur_block += blocks;
+                }
+            }
+        }
+        let data_end = cur_block;
+
+        let cat_bytes = build_catalog_btree(&self.nodes)?;
+        debug_assert_eq!(cat_bytes.len(), (cat_blocks as usize) * BLOCK_SIZE);
+
+        let ext_bytes = build_empty_extents_btree();
+
+        let mut alloc_bytes = vec![0u8; (alloc_blocks as usize) * BLOCK_SIZE];
+        let mut used_count: u32 = 0;
+        for b in 0..data_end {
+            set_bitmap_bit(&mut alloc_bytes, b as usize);
+            used_count += 1;
+        }
+        let last_block = total_blocks - 1;
+        if last_block >= data_end {
+            set_bitmap_bit(&mut alloc_bytes, last_block as usize);
+            used_count += 1;
+        }
+        let free_blocks = total_blocks.saturating_sub(used_count);
+
+        let vol_hdr = build_volume_header(&VolumeHeaderSpec {
+            file_count,
+            folder_count,
+            total_blocks,
+            free_blocks,
+            next_cnid: self.next_cnid,
+            alloc_fork: (alloc_start, alloc_blocks, alloc_bytes.len() as u64),
+            ext_fork: (ext_start, ext_blocks, ext_bytes.len() as u64),
+            cat_fork: (cat_start, cat_blocks, cat_bytes.len() as u64),
+        });
+
+        let total_size = (total_blocks as usize) * BLOCK_SIZE;
+        let mut img = vec![0u8; total_size];
+
+        img[1024..1536].copy_from_slice(&vol_hdr);
+
+        let a_off = (alloc_start as usize) * BLOCK_SIZE;
+        img[a_off..a_off + alloc_bytes.len()].copy_from_slice(&alloc_bytes);
+
+        let e_off = (ext_start as usize) * BLOCK_SIZE;
+        img[e_off..e_off + ext_bytes.len()].copy_from_slice(&ext_bytes);
+
+        let c_off = (cat_start as usize) * BLOCK_SIZE;
+        img[c_off..c_off + cat_bytes.len()].copy_from_slice(&cat_bytes);
+
+        for node in &self.nodes {
+            if let HfsNodeKind::File { ref data, .. } = node.kind {
+                if !data.is_empty() {
+                    let off = (node.data_start_block as usize) * BLOCK_SIZE;
+                    img[off..off + data.len()].copy_from_slice(data);
+                }
+            }
+        }
+
+        let alt_off = total_size - 1024;
+        img[alt_off..alt_off + 512].copy_from_slice(&vol_hdr);
+        Ok(img)
+    }
+}
+
+fn set_bitmap_bit(bitmap: &mut [u8], bit_index: usize) {
+    let byte_idx = bit_index / 8;
+    let bit_pos = 7 - (bit_index % 8);
+    if byte_idx < bitmap.len() {
+        bitmap[byte_idx] |= 1u8 << bit_pos;
+    }
+}
+
+struct VolumeHeaderSpec {
+    file_count: u32,
+    folder_count: u32,
+    total_blocks: u32,
+    free_blocks: u32,
+    next_cnid: u32,
+    alloc_fork: (u32, u32, u64),
+    ext_fork: (u32, u32, u64),
+    cat_fork: (u32, u32, u64),
+}
+
+fn build_volume_header(spec: &VolumeHeaderSpec) -> [u8; 512] {
+    let mut h = [0u8; 512];
+    write_u16_be(&mut h, 0, 0x482b);
+    write_u16_be(&mut h, 2, 4);
+    write_u32_be(&mut h, 4, 1 << 8);
+    h[8..12].copy_from_slice(b"10.0");
+    write_u32_be(&mut h, 16, HFS_EPOCH_2026);
+    write_u32_be(&mut h, 20, HFS_EPOCH_2026);
+    write_u32_be(&mut h, 24, 0);
+    write_u32_be(&mut h, 28, HFS_EPOCH_2026);
+    write_u32_be(&mut h, 32, spec.file_count);
+    write_u32_be(&mut h, 36, spec.folder_count);
+    write_u32_be(&mut h, 40, BLOCK_SIZE as u32);
+    write_u32_be(&mut h, 44, spec.total_blocks);
+    write_u32_be(&mut h, 48, spec.free_blocks);
+    write_u32_be(&mut h, 52, 0);
+    write_u32_be(&mut h, 56, BLOCK_SIZE as u32 * 4);
+    write_u32_be(&mut h, 60, BLOCK_SIZE as u32 * 4);
+    write_u32_be(&mut h, 64, spec.next_cnid);
+    write_u32_be(&mut h, 68, 1);
+    write_u64_be(&mut h, 72, 1);
+
+    write_fork_data(
+        &mut h,
+        112,
+        spec.alloc_fork.2,
+        BLOCK_SIZE as u32,
+        spec.alloc_fork.0,
+        spec.alloc_fork.1,
+    );
+    write_fork_data(
+        &mut h,
+        192,
+        spec.ext_fork.2,
+        EXT_NODE_SIZE as u32,
+        spec.ext_fork.0,
+        spec.ext_fork.1,
+    );
+    write_fork_data(
+        &mut h,
+        272,
+        spec.cat_fork.2,
+        CAT_NODE_SIZE as u32,
+        spec.cat_fork.0,
+        spec.cat_fork.1,
+    );
+    h
+}
+
+fn write_fork_data(
+    buf: &mut [u8],
+    off: usize,
+    logical_size: u64,
+    clump_size: u32,
+    start_block: u32,
+    block_count: u32,
+) {
+    write_u64_be(buf, off, logical_size);
+    write_u32_be(buf, off + 8, clump_size);
+    write_u32_be(buf, off + 12, block_count);
+    write_u32_be(buf, off + 16, start_block);
+    write_u32_be(buf, off + 20, block_count);
+}
+
+fn build_empty_extents_btree() -> Vec<u8> {
+    let mut node = vec![0u8; EXT_NODE_SIZE];
+    node[8] = 1;
+    node[9] = 0;
+    write_u16_be(&mut node, 10, 3);
+
+    write_u16_be(&mut node, 14, 0);
+    write_u32_be(&mut node, 16, 0);
+    write_u32_be(&mut node, 20, 0);
+    write_u32_be(&mut node, 24, 0);
+    write_u32_be(&mut node, 28, 0);
+    write_u16_be(&mut node, 32, EXT_NODE_SIZE as u16);
+    write_u16_be(&mut node, 34, 10);
+    write_u32_be(&mut node, 36, 1);
+    write_u32_be(&mut node, 40, 0);
+    write_u32_be(&mut node, 46, EXT_NODE_SIZE as u32);
+    node[50] = 0;
+    node[51] = 0;
+    write_u32_be(&mut node, 52, 0x0000_0002);
+
+    node[248] = 0x80;
+
+    let end = EXT_NODE_SIZE;
+    write_u16_be(&mut node, end - 2, 14);
+    write_u16_be(&mut node, end - 4, 120);
+    write_u16_be(&mut node, end - 6, 248);
+    write_u16_be(&mut node, end - 8, (end - 8) as u16);
+    node
+}
+
+struct CatalogRecord {
+    parent_id: u32,
+    name_utf16: Vec<u16>,
+    key_bytes: Vec<u8>,
+    record_bytes: Vec<u8>,
+}
+
+fn build_catalog_btree(nodes: &[HfsNode]) -> Result<Vec<u8>> {
+    let mut records: Vec<CatalogRecord> = Vec::with_capacity(nodes.len() * 2);
+
+    for node in nodes {
+        let name_u16: Vec<u16> = node.name.encode_utf16().collect();
+        if name_u16.len() > 255 {
+            return Err(HfsPlusError::Format(
+                format!(
+                "HFS+ filename exceeds 255 UTF-16 code units: `{}`",
+                node.name
+            ),
+            ));
+        }
+
+        let key_bytes = encode_catalog_key(node.parent_cnid, &name_u16);
+        let payload = match node.kind {
+            HfsNodeKind::Dir { ref children } => {
+                encode_folder_record(node.cnid, children.len() as u32)
+            }
+            HfsNodeKind::File {
+                mode,
+                ref data,
+                is_symlink,
+            } => encode_file_record(
+                node.cnid,
+                mode,
+                data.len() as u64,
+                node.data_start_block,
+                node.data_block_count,
+                is_symlink,
+            ),
+        };
+        let mut full = Vec::with_capacity(key_bytes.len() + payload.len());
+        full.extend_from_slice(&key_bytes);
+        full.extend_from_slice(&payload);
+        records.push(CatalogRecord {
+            parent_id: node.parent_cnid,
+            name_utf16: name_u16.clone(),
+            key_bytes,
+            record_bytes: full,
+        });
+
+        let is_folder = matches!(node.kind, HfsNodeKind::Dir { .. });
+        let t_key = encode_catalog_key(node.cnid, &[]);
+        let t_payload = encode_thread_record(is_folder, node.parent_cnid, &name_u16);
+        let mut t_full = Vec::with_capacity(t_key.len() + t_payload.len());
+        t_full.extend_from_slice(&t_key);
+        t_full.extend_from_slice(&t_payload);
+        records.push(CatalogRecord {
+            parent_id: node.cnid,
+            name_utf16: Vec::new(),
+            key_bytes: t_key,
+            record_bytes: t_full,
+        });
+    }
+
+    records.sort_by(|a, b| {
+        a.parent_id
+            .cmp(&b.parent_id)
+            .then_with(|| cmp_hfs_name(&a.name_utf16, &b.name_utf16))
+    });
+
+    let leaf_record_count = records.len() as u32;
+    let max_body = CAT_NODE_SIZE - 14 - 2;
+    let mut leaf_groups: Vec<Vec<usize>> = Vec::new();
+    let mut cur_group: Vec<usize> = Vec::new();
+    let mut cur_bytes: usize = 0;
+
+    for (i, rec) in records.iter().enumerate() {
+        let entry_cost = rec.record_bytes.len() + 2;
+        if !cur_group.is_empty() && cur_bytes + entry_cost > max_body {
+            leaf_groups.push(cur_group);
+            cur_group = Vec::new();
+            cur_bytes = 0;
+        }
+        cur_group.push(i);
+        cur_bytes += entry_cost;
+    }
+    if !cur_group.is_empty() {
+        leaf_groups.push(cur_group);
+    }
+
+    let num_leaves = leaf_groups.len();
+    let mut all_nodes: Vec<Vec<u8>> = Vec::new();
+    all_nodes.push(vec![0u8; CAT_NODE_SIZE]);
+
+    let mut current_level: Vec<(Vec<u8>, u32)> = Vec::with_capacity(num_leaves);
+    for (li, group) in leaf_groups.iter().enumerate() {
+        let node_id = (li + 1) as u32;
+        let b_link = if li == 0 { 0 } else { li as u32 };
+        let f_link = if li + 1 == num_leaves {
+            0
+        } else {
+            (li + 2) as u32
+        };
+        let recs: Vec<&[u8]> = group
+            .iter()
+            .map(|&idx| records[idx].record_bytes.as_slice())
+            .collect();
+        all_nodes.push(encode_btree_node(0xff, 1, f_link, b_link, &recs));
+        let first_key = records[group[0]].key_bytes.clone();
+        current_level.push((first_key, node_id));
+    }
+
+    let mut tree_depth: u16 = 1;
+    let mut height: u8 = 2;
+    while current_level.len() > 1 {
+        tree_depth += 1;
+        let mut next_level: Vec<(Vec<u8>, u32)> = Vec::new();
+        let mut idx_groups: Vec<Vec<Vec<u8>>> = Vec::new();
+        let mut idx_first_keys: Vec<Vec<u8>> = Vec::new();
+        let mut cur_idx_recs: Vec<Vec<u8>> = Vec::new();
+        let mut cur_used = 0usize;
+
+        for (child_key, child_node_id) in &current_level {
+            let mut ptr_rec = Vec::with_capacity(child_key.len() + 4);
+            ptr_rec.extend_from_slice(child_key);
+            ptr_rec.extend_from_slice(&child_node_id.to_be_bytes());
+            let cost = ptr_rec.len() + 2;
+            if !cur_idx_recs.is_empty() && cur_used + cost > max_body {
+                idx_groups.push(cur_idx_recs);
+                cur_idx_recs = Vec::new();
+                cur_used = 0;
+            }
+            if cur_idx_recs.is_empty() {
+                idx_first_keys.push(child_key.clone());
+            }
+            cur_idx_recs.push(ptr_rec);
+            cur_used += cost;
+        }
+        if !cur_idx_recs.is_empty() {
+            idx_groups.push(cur_idx_recs);
+        }
+
+        let level_start_id = all_nodes.len() as u32;
+        let group_count = idx_groups.len();
+        for (gi, grp) in idx_groups.iter().enumerate() {
+            let node_id = level_start_id + gi as u32;
+            let b_link = if gi == 0 { 0 } else { node_id - 1 };
+            let f_link = if gi + 1 == group_count {
+                0
+            } else {
+                node_id + 1
+            };
+            let refs: Vec<&[u8]> = grp.iter().map(Vec::as_slice).collect();
+            all_nodes.push(encode_btree_node(0x00, height, f_link, b_link, &refs));
+            next_level.push((idx_first_keys[gi].clone(), node_id));
+        }
+
+        current_level = next_level;
+        height += 1;
+    }
+
+    let root_node = current_level[0].1;
+    let total_nodes = all_nodes.len() as u32;
+
+    let mut hdr = vec![0u8; CAT_NODE_SIZE];
+    hdr[8] = 1;
+    hdr[9] = 0;
+    write_u16_be(&mut hdr, 10, 3);
+
+    write_u16_be(&mut hdr, 14, tree_depth);
+    write_u32_be(&mut hdr, 16, root_node);
+    write_u32_be(&mut hdr, 20, leaf_record_count);
+    write_u32_be(&mut hdr, 24, 1);
+    write_u32_be(&mut hdr, 28, num_leaves as u32);
+    write_u16_be(&mut hdr, 32, CAT_NODE_SIZE as u16);
+    write_u16_be(&mut hdr, 34, 516);
+    write_u32_be(&mut hdr, 36, total_nodes);
+    write_u32_be(&mut hdr, 40, 0);
+    write_u32_be(&mut hdr, 46, CAT_NODE_SIZE as u32);
+    hdr[50] = 0;
+    hdr[51] = 0xcf;
+    write_u32_be(&mut hdr, 52, 0x0000_0006);
+
+    let map_len = CAT_NODE_SIZE - 248 - 8;
+    if (total_nodes as usize) > map_len * 8 {
+        return Err(HfsPlusError::Format(
+            "HFS+ catalog B-tree exceeds single-header map capacity".to_string(),
+        ));
+    }
+    for n in 0..total_nodes as usize {
+        set_bitmap_bit(&mut hdr[248..248 + map_len], n);
+    }
+
+    let end = CAT_NODE_SIZE;
+    write_u16_be(&mut hdr, end - 2, 14);
+    write_u16_be(&mut hdr, end - 4, 120);
+    write_u16_be(&mut hdr, end - 6, 248);
+    write_u16_be(&mut hdr, end - 8, (end - 8) as u16);
+    all_nodes[0] = hdr;
+
+    let mut out = Vec::with_capacity(all_nodes.len() * CAT_NODE_SIZE);
+    for n in all_nodes {
+        out.extend_from_slice(&n);
+    }
+    Ok(out)
+}
+
+fn encode_btree_node(kind: u8, height: u8, f_link: u32, b_link: u32, records: &[&[u8]]) -> Vec<u8> {
+    let mut node = vec![0u8; CAT_NODE_SIZE];
+    write_u32_be(&mut node, 0, f_link);
+    write_u32_be(&mut node, 4, b_link);
+    node[8] = kind;
+    node[9] = height;
+    write_u16_be(&mut node, 10, records.len() as u16);
+
+    let mut pos = 14usize;
+    let mut offsets: Vec<u16> = Vec::with_capacity(records.len() + 1);
+    for rec in records {
+        offsets.push(pos as u16);
+        node[pos..pos + rec.len()].copy_from_slice(rec);
+        pos += rec.len();
+    }
+    offsets.push(pos as u16);
+
+    for (i, &off) in offsets.iter().enumerate() {
+        let slot = CAT_NODE_SIZE - (i + 1) * 2;
+        write_u16_be(&mut node, slot, off);
+    }
+    node
+}
+
+fn encode_catalog_key(parent_id: u32, name_utf16: &[u16]) -> Vec<u8> {
+    let key_len = (4 + 2 + name_utf16.len() * 2) as u16;
+    let mut buf = Vec::with_capacity(2 + key_len as usize);
+    buf.extend_from_slice(&key_len.to_be_bytes());
+    buf.extend_from_slice(&parent_id.to_be_bytes());
+    buf.extend_from_slice(&(name_utf16.len() as u16).to_be_bytes());
+    for &ch in name_utf16 {
+        buf.extend_from_slice(&ch.to_be_bytes());
+    }
+    buf
+}
+
+fn encode_folder_record(folder_id: u32, valence: u32) -> Vec<u8> {
+    let mut r = vec![0u8; 88];
+    write_u16_be(&mut r, 0, 0x0001);
+    write_u32_be(&mut r, 4, valence);
+    write_u32_be(&mut r, 8, folder_id);
+    write_u32_be(&mut r, 12, HFS_EPOCH_2026);
+    write_u32_be(&mut r, 16, HFS_EPOCH_2026);
+    write_u32_be(&mut r, 20, HFS_EPOCH_2026);
+    write_u32_be(&mut r, 24, HFS_EPOCH_2026);
+    write_u16_be(&mut r, 42, 0o040755);
+    r
+}
+
+fn encode_file_record(
+    file_id: u32,
+    mode: u32,
+    logical_size: u64,
+    start_block: u32,
+    block_count: u32,
+    is_symlink: bool,
+) -> Vec<u8> {
+    let mut r = vec![0u8; 248];
+    write_u16_be(&mut r, 0, 0x0002);
+    write_u32_be(&mut r, 8, file_id);
+    write_u32_be(&mut r, 12, HFS_EPOCH_2026);
+    write_u32_be(&mut r, 16, HFS_EPOCH_2026);
+    write_u32_be(&mut r, 20, HFS_EPOCH_2026);
+    write_u32_be(&mut r, 24, HFS_EPOCH_2026);
+
+    let bsd_mode: u16 = if is_symlink {
+        0o120777
+    } else {
+        (0o100000 | (mode & 0o7777)) as u16
+    };
+    write_u16_be(&mut r, 42, bsd_mode);
+
+    if is_symlink {
+        r[48..52].copy_from_slice(b"slnk");
+        r[52..56].copy_from_slice(b"rhap");
+    }
+
+    write_fork_data(
+        &mut r,
+        88,
+        logical_size,
+        BLOCK_SIZE as u32,
+        start_block,
+        block_count,
+    );
+    r
+}
+
+fn encode_thread_record(is_folder: bool, parent_id: u32, name_utf16: &[u16]) -> Vec<u8> {
+    let mut r = Vec::with_capacity(10 + name_utf16.len() * 2);
+    let rtype: u16 = if is_folder { 0x0003 } else { 0x0004 };
+    r.extend_from_slice(&rtype.to_be_bytes());
+    r.extend_from_slice(&0u16.to_be_bytes());
+    r.extend_from_slice(&parent_id.to_be_bytes());
+    r.extend_from_slice(&(name_utf16.len() as u16).to_be_bytes());
+    for &ch in name_utf16 {
+        r.extend_from_slice(&ch.to_be_bytes());
+    }
+    r
+}
+
+fn cmp_hfs_name(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
+    let len = a.len().min(b.len());
+    for i in 0..len {
+        let ca = fold_hfs_char(a[i]);
+        let cb = fold_hfs_char(b[i]);
+        if ca != cb {
+            return ca.cmp(&cb);
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn fold_hfs_char(c: u16) -> u16 {
+    if (b'A' as u16..=b'Z' as u16).contains(&c) {
+        c + 32
+    } else {
+        c
+    }
+}
+
+fn write_u16_be(buf: &mut [u8], off: usize, v: u16) {
+    buf[off..off + 2].copy_from_slice(&v.to_be_bytes());
+}
+
+fn write_u32_be(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_be_bytes());
+}
+
+fn write_u64_be(buf: &mut [u8], off: usize, v: u64) {
+    buf[off..off + 8].copy_from_slice(&v.to_be_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_primary_and_alternate_volume_headers() {
+        let mut hfs = HfsPlusBuilder::new("Demo");
+        hfs.add_file("Demo.app/Contents/Info.plist", 0o644, b"<plist/>".to_vec())
+            .unwrap();
+        hfs.add_symlink("Applications", "/Applications").unwrap();
+        let raw = hfs.finish().unwrap();
+        assert_eq!(raw.len() % 4096, 0);
+        assert_eq!(&raw[1024..1026], b"H+");
+        assert_eq!(&raw[raw.len() - 1024..raw.len() - 1022], b"H+");
+    }
+}

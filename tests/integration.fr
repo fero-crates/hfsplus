@@ -1,0 +1,20 @@
+use hfsplus::HfsPlusBuilder;
+
+#[test]
+fn integration_hfsplus_many_files_multi_leaf_btree() {
+    let mut hfs = HfsPlusBuilder::new("MultiLeaf");
+    for i in 0..40 {
+        hfs.add_file(
+            &format!("App.app/Contents/Resources/file_{i:03}.txt"),
+            0o644,
+            format!("payload {i}\n").into_bytes(),
+        )
+        .unwrap();
+    }
+    hfs.add_symlink("Applications", "/Applications").unwrap();
+
+    let raw = hfs.finish().unwrap();
+    assert_eq!(raw.len() % 4096, 0);
+    assert_eq!(&raw[1024..1026], b"H+");
+    assert_eq!(&raw[raw.len() - 1024..raw.len() - 1022], b"H+");
+}
