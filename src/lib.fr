@@ -3,6 +3,10 @@
 //! Produces deterministic, unfragmented 4096-byte-block HFS+ volume images supporting nested
 //! directories, executable Unix file modes, and macOS symbolic links (`slnk`/`rhap`).
 //!
+//! Names are stored as macOS wants them: decomposed, and with `:` for the `/` that the Finder
+//! shows. The volume does not tell capital from small letters, so two names in a directory that
+//! differ only in case are an error.
+//!
 //! # Quick Start
 //!
 //! ```fero
@@ -18,9 +22,13 @@
 
 #![deny(missing_docs)]
 
+mod tables;
+
 use std::collections::BTreeMap;
 
 use errors::Error;
+
+use crate::tables::{COMBINING, DECOMPOSE, FOLD};
 
 const BLOCK_SIZE: usize = 4096;
 const CAT_NODE_SIZE: usize = 8192;
@@ -47,7 +55,8 @@ pub type Result<T> = std::result::Result<T, HfsPlusError>;
 #[derive(Clone, Debug)]
 enum HfsNodeKind {
     Dir {
-        children: BTreeMap<String, usize>,
+        /// By the folded name, since the volume is not case-sensitive.
+        children: BTreeMap<Vec<u16>, usize>,
     },
     File {
         mode: u32,
@@ -59,7 +68,8 @@ enum HfsNodeKind {
 struct HfsNode {
     cnid: u32,
     parent_cnid: u32,
-    name: String,
+    /// As stored on disk.
+    name: Vec<u16>,
     kind: HfsNodeKind,
     data_start_block: u32,
     data_block_count: u32,
@@ -82,7 +92,7 @@ impl HfsPlusBuilder {
         let root = HfsNode {
             cnid: HFS_ROOT_FOLDER_ID,
             parent_cnid: HFS_ROOT_PARENT_ID,
-            name,
+            name: disk_name(&name),
             kind: HfsNodeKind::Dir {
                 children: BTreeMap::new(),
             },
@@ -125,66 +135,98 @@ impl HfsPlusBuilder {
         let (dir_part, name) = clean
             .rfind('/')
             .map_or(("", clean), |idx| (&clean[..idx], &clean[idx + 1..]));
+        let disk = check_name(name)?;
+        let key = fold_name(&disk);
         let parent_idx = self.ensure_dir_path(dir_part)?;
+        let kind = HfsNodeKind::File {
+            mode,
+            data,
+            is_symlink,
+        };
+        if let Some(idx) = self.find_child(parent_idx, &key, &disk, name)? {
+            if matches!(self.nodes[idx].kind, HfsNodeKind::Dir { .. }) {
+                return Err(HfsPlusError::Format(
+                    format!("HFS+ path `{clean}` is a directory"),
+                ));
+            }
+            self.nodes[idx].kind = kind;
+            return Ok(());
+        }
+        let _ = self.push_child(parent_idx, key, disk, kind);
+        Ok(())
+    }
+
+    /// Looks up a name in a directory. An error when it holds the same name in other letters.
+    fn find_child(
+        &self,
+        parent_idx: usize,
+        key: &[u16],
+        disk: &[u16],
+        name: &str,
+    ) -> Result<Option<usize>> {
+        let HfsNodeKind::Dir { ref children } = self.nodes[parent_idx].kind else {
+            return Err(HfsPlusError::Format(
+                format!("HFS+ path component `{name}` has a file as parent"),
+            ));
+        };
+        let Some(&idx) = children.get(key) else {
+            return Ok(None);
+        };
+        if self.nodes[idx].name != disk {
+            return Err(HfsPlusError::Format(
+                format!(
+                    "HFS+ names `{}` and `{name}` differ only in case",
+                    String::from_utf16_lossy(&self.nodes[idx].name)
+                ),
+            ));
+        }
+        Ok(Some(idx))
+    }
+
+    fn push_child(
+        &mut self,
+        parent_idx: usize,
+        key: Vec<u16>,
+        name: Vec<u16>,
+        kind: HfsNodeKind,
+    ) -> usize {
         let parent_cnid = self.nodes[parent_idx].cnid;
         let cnid = self.next_cnid;
         self.next_cnid += 1;
-
         let new_idx = self.nodes.len();
         self.nodes.push(HfsNode {
             cnid,
             parent_cnid,
-            name: name.to_string(),
-            kind: HfsNodeKind::File {
-                mode,
-                data,
-                is_symlink,
-            },
+            name,
+            kind,
             data_start_block: 0,
             data_block_count: 0,
         });
-
         if let HfsNodeKind::Dir { ref mut children } = self.nodes[parent_idx].kind {
-            children.insert(name.to_string(), new_idx);
+            children.insert(key, new_idx);
         }
-        Ok(())
+        new_idx
     }
 
     fn ensure_dir_path(&mut self, rel_dir: &str) -> Result<usize> {
         let mut cur_idx = 0usize;
-        for part in rel_dir.split('/').filter(|s| !s.is_empty()) {
-            let existing = match self.nodes[cur_idx].kind {
-                HfsNodeKind::Dir { ref children } => children.get(part).copied(),
-                HfsNodeKind::File { .. } => {
-                    return Err(HfsPlusError::Format(
-                        format!(
-                        "HFS+ path component `{part}` has a file as parent"
-                    ),
-                    ));
+        for part in rel_dir.split('/').filter(|s| !s.is_empty() && *s != ".") {
+            let disk = check_name(part)?;
+            let key = fold_name(&disk);
+            cur_idx = match self.find_child(cur_idx, &key, &disk, part)? {
+                Some(idx) => idx,
+                None => {
+                    let kind = HfsNodeKind::Dir {
+                        children: BTreeMap::new(),
+                    };
+                    self.push_child(cur_idx, key, disk, kind)
                 }
             };
-            if let Some(child_idx) = existing {
-                cur_idx = child_idx;
-            } else {
-                let parent_cnid = self.nodes[cur_idx].cnid;
-                let cnid = self.next_cnid;
-                self.next_cnid += 1;
-                let new_idx = self.nodes.len();
-                self.nodes.push(HfsNode {
-                    cnid,
-                    parent_cnid,
-                    name: part.to_string(),
-                    kind: HfsNodeKind::Dir {
-                        children: BTreeMap::new(),
-                    },
-                    data_start_block: 0,
-                    data_block_count: 0,
-                });
-                if let HfsNodeKind::Dir { ref mut children } = self.nodes[cur_idx].kind {
-                    children.insert(part.to_string(), new_idx);
-                }
-                cur_idx = new_idx;
-            }
+        }
+        if !matches!(self.nodes[cur_idx].kind, HfsNodeKind::Dir { .. }) {
+            return Err(HfsPlusError::Format(
+                format!("HFS+ path `{rel_dir}` is a file"),
+            ));
         }
         Ok(cur_idx)
     }
@@ -416,7 +458,7 @@ fn build_empty_extents_btree() -> Vec<u8> {
 
 struct CatalogRecord {
     parent_id: u32,
-    name_utf16: Vec<u16>,
+    folded: Vec<u16>,
     key_bytes: Vec<u8>,
     record_bytes: Vec<u8>,
 }
@@ -425,17 +467,17 @@ fn build_catalog_btree(nodes: &[HfsNode]) -> Result<Vec<u8>> {
     let mut records: Vec<CatalogRecord> = Vec::with_capacity(nodes.len() * 2);
 
     for node in nodes {
-        let name_u16: Vec<u16> = node.name.encode_utf16().collect();
+        let name_u16 = &node.name;
         if name_u16.len() > 255 {
             return Err(HfsPlusError::Format(
                 format!(
                 "HFS+ filename exceeds 255 UTF-16 code units: `{}`",
-                node.name
+                String::from_utf16_lossy(name_u16)
             ),
             ));
         }
 
-        let key_bytes = encode_catalog_key(node.parent_cnid, &name_u16);
+        let key_bytes = encode_catalog_key(node.parent_cnid, name_u16);
         let payload = match node.kind {
             HfsNodeKind::Dir { ref children } => {
                 encode_folder_record(node.cnid, children.len() as u32)
@@ -458,20 +500,20 @@ fn build_catalog_btree(nodes: &[HfsNode]) -> Result<Vec<u8>> {
         full.extend_from_slice(&payload);
         records.push(CatalogRecord {
             parent_id: node.parent_cnid,
-            name_utf16: name_u16.clone(),
+            folded: fold_name(name_u16),
             key_bytes,
             record_bytes: full,
         });
 
         let is_folder = matches!(node.kind, HfsNodeKind::Dir { .. });
         let t_key = encode_catalog_key(node.cnid, &[]);
-        let t_payload = encode_thread_record(is_folder, node.parent_cnid, &name_u16);
+        let t_payload = encode_thread_record(is_folder, node.parent_cnid, name_u16);
         let mut t_full = Vec::with_capacity(t_key.len() + t_payload.len());
         t_full.extend_from_slice(&t_key);
         t_full.extend_from_slice(&t_payload);
         records.push(CatalogRecord {
             parent_id: node.cnid,
-            name_utf16: Vec::new(),
+            folded: Vec::new(),
             key_bytes: t_key,
             record_bytes: t_full,
         });
@@ -480,7 +522,7 @@ fn build_catalog_btree(nodes: &[HfsNode]) -> Result<Vec<u8>> {
     records.sort_by(|a, b| {
         a.parent_id
             .cmp(&b.parent_id)
-            .then_with(|| cmp_hfs_name(&a.name_utf16, &b.name_utf16))
+            .then_with(|| a.folded.cmp(&b.folded))
     });
 
     let leaf_record_count = records.len() as u32;
@@ -721,24 +763,86 @@ fn encode_thread_record(is_folder: bool, parent_id: u32, name_utf16: &[u16]) -> 
     r
 }
 
-fn cmp_hfs_name(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
-    let len = a.len().min(b.len());
-    for i in 0..len {
-        let ca = fold_hfs_char(a[i]);
-        let cb = fold_hfs_char(b[i]);
-        if ca != cb {
-            return ca.cmp(&cb);
-        }
+/// The name of one file as it is stored, or an error when it cannot be one.
+fn check_name(name: &str) -> Result<Vec<u16>> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('\0') {
+        return Err(HfsPlusError::Format(
+            format!("invalid HFS+ file name `{name}`"),
+        ));
     }
-    a.len().cmp(&b.len())
+    Ok(disk_name(name))
 }
 
-fn fold_hfs_char(c: u16) -> u16 {
-    if (b'A' as u16..=b'Z' as u16).contains(&c) {
-        c + 32
-    } else {
-        c
+/// Decomposes a name into the order of its combining characters, and stores `:` as `/`: the
+/// system shows one for the other.
+fn disk_name(name: &str) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::with_capacity(name.len());
+    for unit in name.encode_utf16() {
+        decompose(
+            if unit == b':' as u16 {
+                b'/' as u16
+            } else {
+                unit
+            },
+            &mut out,
+        );
     }
+    let mut start = 0;
+    while start < out.len() {
+        let len = out[start..]
+            .iter()
+            .take_while(|c| combining_class(**c) != 0)
+            .count();
+        out[start..start + len].sort_by_key(|c| combining_class(*c));
+        start += len + 1;
+    }
+    out
+}
+
+fn decompose(c: u16, out: &mut Vec<u16>) {
+    if (0xac00..0xd7a4).contains(&c) {
+        // Hangul syllables
+        let i = c - 0xac00;
+        out.push(0x1100 + i / 588);
+        out.push(0x1161 + i % 588 / 28);
+        if i % 28 != 0 {
+            out.push(0x11a7 + i % 28);
+        }
+        return;
+    }
+    match DECOMPOSE.binary_search_by_key(&c, |e| e.0) {
+        Ok(i) => {
+            let (_, first, second) = DECOMPOSE[i];
+            decompose(first, out);
+            if second != 0 {
+                out.push(second);
+            }
+        }
+        Err(_) => out.push(c),
+    }
+}
+
+fn combining_class(c: u16) -> u8 {
+    let i = COMBINING.partition_point(|e| e.1 < c);
+    match COMBINING.get(i) {
+        Some(e) if e.0 <= c => e.2,
+        _ => 0,
+    }
+}
+
+/// The name in the form that decides order and equality: small letters, and without the
+/// characters that are not looked at.
+fn fold_name(name: &[u16]) -> Vec<u16> {
+    name.iter()
+        .filter(|c| !matches!(**c, 0x200c..=0x200f | 0x202a..=0x202e | 0x206a..=0x206f | 0xfeff))
+        .map(|c| {
+            let i = FOLD.partition_point(|e| e.1 < *c);
+            match FOLD.get(i) {
+                Some(e) if e.0 <= *c && (*c - e.0) % e.2 == 0 => *c - e.0 + e.3,
+                _ => *c,
+            }
+        })
+        .collect()
 }
 
 fn write_u16_be(buf: &mut [u8], off: usize, v: u16) {
@@ -767,5 +871,51 @@ mod tests {
         assert_eq!(raw.len() % 4096, 0);
         assert_eq!(&raw[1024..1026], b"H+");
         assert_eq!(&raw[raw.len() - 1024..raw.len() - 1022], b"H+");
+    }
+    fn names(hfs: &HfsPlusBuilder) -> Vec<String> {
+        hfs.nodes[1..]
+            .iter()
+            .map(|n| String::from_utf16(&n.name).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn one_entry_per_name() {
+        let mut hfs = HfsPlusBuilder::new("Demo");
+        hfs.add_file("x/a", 0o644, b"1".to_vec()).unwrap();
+        hfs.add_file("x/a", 0o644, b"22".to_vec()).unwrap();
+        assert_eq!(names(&hfs), ["x", "a"]);
+        assert!(hfs.add_file("x/A", 0o644, Vec::new()).is_err());
+        assert!(hfs.add_file("X/b", 0o644, Vec::new()).is_err());
+        assert!(hfs.add_file("x", 0o644, Vec::new()).is_err());
+        assert!(hfs.add_dir("x/a").is_err());
+        assert!(hfs.add_file("x/a/b", 0o644, Vec::new()).is_err());
+        assert!(hfs.add_file("x/..", 0o644, Vec::new()).is_err());
+        let _ = hfs.finish().unwrap();
+    }
+
+    #[test]
+    fn names_are_decomposed() {
+        let get = |s: &str| String::from_utf16(&disk_name(s)).unwrap();
+        assert_eq!(get("Caf\u{e9}.txt"), "Cafe\u{301}.txt");
+        // Two steps, and Hangul
+        assert_eq!(get("\u{1ed8}\u{d55c}"), "O\u{323}\u{302}\u{1112}\u{1161}\u{11ab}");
+        // The mark below comes before the one above.
+        assert_eq!(get("a\u{301}\u{323}b"), "a\u{323}\u{301}b");
+        // Left alone: letterlike symbols, compatibility ideographs, what is not in the BMP
+        assert_eq!(get("\u{212b}\u{f900}\u{1f600}"), "\u{212b}\u{f900}\u{1f600}");
+        assert_eq!(get("a:b"), "a/b");
+    }
+
+    #[test]
+    fn order_of_other_scripts() {
+        let fold = |s: &str| fold_name(&disk_name(s));
+        // Zhe is after a, whatever the case; marks for the direction of text do not count.
+        assert!(fold("\u{0416}a") > fold("\u{0430}b"));
+        assert_eq!(fold("\u{0416}\u{200e}"), fold("\u{0436}"));
+        assert_eq!(fold("\u{03a3}\u{0141}"), fold("\u{03c3}\u{0142}"));
+        // Not every second one is a capital letter.
+        assert_eq!(fold("\u{0461}"), [0x0461]);
+        assert_eq!(fold("\u{0181}"), [0x0253]);
     }
 }
