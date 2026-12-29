@@ -1,6 +1,6 @@
 [package]
 name = "hfsplus"
-version = "0.1.0"
+version = "0.1.1"
 description = "Pure-Fero read-only HFS+ filesystem volume image builder (Apple TN1150)"
 license = "MIT"
 repository = "https://github.com/fero-crates/hfsplus"
@@ -9,4 +9,4 @@ categories = ["encoding", "filesystem"]
 keywords = ["hfsplus", "hfs", "macos", "dmg", "filesystem"]
 
 [dependencies]
-errors = "0.1"
+errors = "0.1.1"
